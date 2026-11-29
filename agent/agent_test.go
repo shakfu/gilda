@@ -670,3 +670,59 @@ func TestGeneratedCallIDsDifferBetweenATaskAndItsCaller(t *testing.T) {
 		t.Fatalf("call ids %q", ids)
 	}
 }
+
+func TestRunMessageSendsPartsAndStripsImagesForAModelWithout(t *testing.T) {
+	msg := llm.Message{Role: llm.User, Text: "what is this?", Parts: []llm.Part{
+		{Kind: llm.PartImage, MediaType: "image/png", Data: []byte("PNG")},
+		{Kind: llm.PartText, Text: "and this"},
+	}}
+	for _, accepts := range []bool{false, true} {
+		p := mock.New(mock.Step{Text: "a cat"})
+		a := New(Config{Provider: p, Model: "m", Images: accepts})
+		if _, err := a.RunMessage(context.Background(), msg, nil); err != nil {
+			t.Fatal(err)
+		}
+		sent := p.Requests[0].Messages[0]
+		if sent.Text != "what is this?" || len(sent.Parts) != 2 || sent.Parts[1].Text != "and this" {
+			t.Fatalf("accepts %v: sent %+v", accepts, sent)
+		}
+		if got := sent.Parts[0].Kind == llm.PartImage; got != accepts {
+			t.Fatalf("accepts %v: first part %+v", accepts, sent.Parts[0])
+		}
+		if a.History[0].Parts[0].Kind != llm.PartImage {
+			t.Fatalf("accepts %v: the history lost the image", accepts)
+		}
+	}
+}
+
+func TestRunMessageRefusesANonUserMessage(t *testing.T) {
+	a := New(Config{Provider: mock.New(), Model: "m"})
+	if _, err := a.RunMessage(context.Background(), llm.Message{Role: llm.Assistant, Text: "x"}, nil); err == nil {
+		t.Fatal("an assistant prompt was accepted")
+	}
+	if len(a.History) != 0 {
+		t.Fatalf("history %+v", a.History)
+	}
+}
+
+func TestSamplingReachesEveryRequest(t *testing.T) {
+	temp, topP := 0.3, 0.9
+	p := mock.New(mock.Step{Calls: []mock.Call{{Name: "nope"}}}, mock.Step{Text: "done"})
+	a := New(Config{Provider: p, Model: "m", Temperature: &temp, TopP: &topP, Stop: []string{"END"}})
+	if _, err := a.Run(context.Background(), "go", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range p.Requests {
+		if r.Temperature == nil || *r.Temperature != temp || r.TopP == nil || *r.TopP != topP || len(r.Stop) != 1 {
+			t.Fatalf("request %d: %+v %+v %v", i, r.Temperature, r.TopP, r.Stop)
+		}
+	}
+}
+
+func TestAttachedImagesCountTowardTheEstimate(t *testing.T) {
+	a := New(Config{Provider: mock.New(), Model: "m"})
+	req := llm.Request{Messages: []llm.Message{{Role: llm.User, Parts: []llm.Part{{Kind: llm.PartImage, MediaType: "image/png", Data: []byte("x")}}}}}
+	if got := a.inputEstimate(req); got < imageTokens {
+		t.Fatalf("estimate %d, want at least %d", got, imageTokens)
+	}
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- `Agent.RunMessage` runs a prompt given as an `llm.Message`, so a front-end can send attachments as `Parts`; `Run` calls it with a text message. A model without `Images` gets a note in place of each attached image, as it already did for images from tools. The input estimate counts attached images at the same 1500 tokens, and documents at their encoded size.
+
+- `agent.Config` takes `Temperature`, `TopP` and `Stop`, sent in every request. An adapter whose API lacks one refuses the request.
+
 ## 0.2.0
 
 ### Breaking

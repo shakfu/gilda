@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/shakfu/gilda/llm"
@@ -47,6 +48,11 @@ type Config struct {
 	// MaxTokens caps one response. Default 32000.
 	MaxTokens int64
 	Effort    string
+	// Temperature, TopP and Stop go into every request; see llm.Request. An adapter whose API
+	// lacks one refuses the request rather than drop it.
+	Temperature *float64
+	TopP        *float64
+	Stop        []string
 	// MaxTurns caps provider round-trips per prompt. Default 64.
 	MaxTurns int
 	// StreamRetries bounds the resends of a round-trip whose stream ended early. Each resend
@@ -209,11 +215,19 @@ func (a *Agent) Reset() {
 // Run sends prompt and loops until the model stops calling tools. On a failure before the model
 // replied, the prompt is taken back out of the history.
 func (a *Agent) Run(ctx context.Context, prompt string, emit func(Event)) (Result, error) {
+	return a.RunMessage(ctx, llm.Message{Role: llm.User, Text: prompt}, emit)
+}
+
+// RunMessage is Run for a user message that may carry Parts, such as attached images.
+func (a *Agent) RunMessage(ctx context.Context, msg llm.Message, emit func(Event)) (Result, error) {
+	if msg.Role != llm.User {
+		return Result{}, fmt.Errorf("agent: a prompt must be a user message, not %q", msg.Role)
+	}
 	if emit == nil {
 		emit = func(Event) {}
 	}
 	start := len(a.History)
-	a.History = append(a.History, llm.Message{Role: llm.User, Text: prompt})
+	a.History = append(a.History, msg)
 	var res Result
 	cut := 0 // consecutive round-trips whose stream ended early
 	for res.Turns < a.MaxTurns {
@@ -330,13 +344,16 @@ func (a *Agent) Run(ctx context.Context, prompt string, emit func(Event)) (Resul
 
 func (a *Agent) request() llm.Request {
 	return llm.Request{
-		Model:     a.Model,
-		System:    a.System,
-		Messages:  a.messages(),
-		Tools:     tool.Specs(a.Tools),
-		MaxTokens: a.MaxTokens,
-		Effort:    a.Effort,
-		SessionID: a.SessionID,
+		Model:       a.Model,
+		System:      a.System,
+		Messages:    a.messages(),
+		Tools:       tool.Specs(a.Tools),
+		MaxTokens:   a.MaxTokens,
+		Effort:      a.Effort,
+		Temperature: a.Temperature,
+		TopP:        a.TopP,
+		Stop:        a.Stop,
+		SessionID:   a.SessionID,
 	}
 }
 
@@ -346,6 +363,14 @@ func (a *Agent) inputEstimate(req llm.Request) int64 {
 	n := len(req.System)
 	for _, m := range req.Messages {
 		n += len(m.Text)
+		for _, p := range m.Parts {
+			// A document is counted at its encoded size, which overstates a PDF's tokens.
+			if p.Kind == llm.PartImage {
+				n += imageTokens * bytesPerToken
+			} else {
+				n += len(p.Text) + len(p.Data)
+			}
+		}
 		for _, c := range m.Calls {
 			n += len(c.Name) + len(c.Arguments)
 		}
@@ -382,6 +407,16 @@ func (a *Agent) messages() []llm.Message {
 			}
 		}
 		out[i].Results = rs
+		if hasImagePart(m) {
+			ps := make([]llm.Part, 0, len(m.Parts))
+			for _, p := range m.Parts {
+				if p.Kind == llm.PartImage {
+					p = llm.Part{Kind: llm.PartText, Text: strings.TrimPrefix(imageNote, "\n")}
+				}
+				ps = append(ps, p)
+			}
+			out[i].Parts = ps
+		}
 	}
 	if out == nil {
 		return a.History
@@ -392,6 +427,15 @@ func (a *Agent) messages() []llm.Message {
 func hasImages(m llm.Message) bool {
 	for _, r := range m.Results {
 		if len(r.Images) > 0 {
+			return true
+		}
+	}
+	return hasImagePart(m)
+}
+
+func hasImagePart(m llm.Message) bool {
+	for _, p := range m.Parts {
+		if p.Kind == llm.PartImage {
 			return true
 		}
 	}
