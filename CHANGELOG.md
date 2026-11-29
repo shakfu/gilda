@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Added
+
+- A negative `agent.Config.MaxTokens` sends no output cap, leaving the provider's default. Zero still means 32000. A front-end with no cap of its own sent 32000, which a model with a lower output limit may reject.
+
 ## 0.3.0
 
 ### Added

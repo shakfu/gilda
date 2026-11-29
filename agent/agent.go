@@ -45,7 +45,8 @@ type Config struct {
 	Model    string
 	System   string
 	Tools    []tool.Tool
-	// MaxTokens caps one response. Default 32000.
+	// MaxTokens caps one response. Default 32000; negative sends no cap, leaving the provider's
+	// default, which Anthropic lacks. With no cap, Reserve is asked for no output tokens.
 	MaxTokens int64
 	Effort    string
 	// Temperature, TopP and Stop go into every request; see llm.Request. An adapter whose API
@@ -348,7 +349,7 @@ func (a *Agent) request() llm.Request {
 		System:      a.System,
 		Messages:    a.messages(),
 		Tools:       tool.Specs(a.Tools),
-		MaxTokens:   a.MaxTokens,
+		MaxTokens:   max(a.MaxTokens, 0),
 		Effort:      a.Effort,
 		Temperature: a.Temperature,
 		TopP:        a.TopP,

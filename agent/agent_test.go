@@ -726,3 +726,16 @@ func TestAttachedImagesCountTowardTheEstimate(t *testing.T) {
 		t.Fatalf("estimate %d, want at least %d", got, imageTokens)
 	}
 }
+
+func TestANegativeMaxTokensSendsNoCap(t *testing.T) {
+	for _, tc := range []struct{ set, want int64 }{{0, 32000}, {-1, 0}, {500, 500}} {
+		p := mock.New(mock.Step{Text: "ok"})
+		a := New(Config{Provider: p, Model: "m", MaxTokens: tc.set})
+		if _, err := a.Run(context.Background(), "go", nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Requests[0].MaxTokens; got != tc.want {
+			t.Errorf("MaxTokens %d sent %d, want %d", tc.set, got, tc.want)
+		}
+	}
+}
