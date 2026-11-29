@@ -22,6 +22,7 @@ type Server struct {
 	scripts []string
 	Bodies  []map[string]any
 	Paths   []string
+	Headers []http.Header
 }
 
 // New starts a server. Each script is raw SSE text; lines are sent as written.
@@ -40,6 +41,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.Bodies = append(s.Bodies, body)
 	s.Paths = append(s.Paths, r.URL.Path)
+	s.Headers = append(s.Headers, r.Header.Clone())
 	if len(s.scripts) == 0 {
 		s.mu.Unlock()
 		http.Error(w, `{"error":{"message":"no script"}}`, http.StatusInternalServerError)
@@ -127,3 +129,21 @@ func ImageHistory(callID string) []llm.Message {
 
 // PNGDataURL is the data URL of ImageHistory's image.
 const PNGDataURL = "data:image/png;base64,UE5HREFUQQ=="
+
+// PartsMessage is a user message with text, then a text part, a PNG image and a PDF.
+func PartsMessage() llm.Message {
+	return llm.Message{Role: llm.User, Text: "compare", Parts: []llm.Part{
+		{Kind: llm.PartText, Text: "these"},
+		{Kind: llm.PartImage, MediaType: "image/png", Data: []byte("PNGDATA")},
+		{Kind: llm.PartDocument, MediaType: "application/pdf", Data: []byte("PDFDATA"), Name: "a.pdf"},
+	}}
+}
+
+// PDFDataURL is the data URL of PartsMessage's document.
+const PDFDataURL = "data:application/pdf;base64,UERGREFUQQ=="
+
+// Sampling sets the request's temperature, top_p, stop sequences and a named tool choice.
+func Sampling(req llm.Request) llm.Request {
+	req.Temperature, req.TopP, req.Stop, req.ToolChoice = llm.Float(0.5), llm.Float(0.9), []string{"END"}, req.Tools[0].Name
+	return req
+}

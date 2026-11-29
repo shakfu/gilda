@@ -77,16 +77,24 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Ev
 }
 
 func (p *Provider) params(req llm.Request) (responses.ResponseNewParams, error) {
+	if err := req.Check(); err != nil {
+		return responses.ResponseNewParams{}, err
+	}
+	if len(req.Stop) > 0 {
+		return responses.ResponseNewParams{}, errors.New("openai: the Responses API takes no stop sequences")
+	}
 	input, err := p.input(req)
 	if err != nil {
 		return responses.ResponseNewParams{}, err
 	}
 	params := responses.ResponseNewParams{
-		Model:           shared.ResponsesModel(req.Model),
-		Input:           responses.ResponseNewParamsInputUnion{OfInputItemList: input},
-		Store:           sdk.Bool(false),
-		MaxOutputTokens: sdk.Int(req.MaxTokens),
-		Include:         []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+		Model:   shared.ResponsesModel(req.Model),
+		Input:   responses.ResponseNewParamsInputUnion{OfInputItemList: input},
+		Store:   sdk.Bool(false),
+		Include: []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent},
+	}
+	if req.MaxTokens > 0 {
+		params.MaxOutputTokens = sdk.Int(req.MaxTokens)
 	}
 	if req.System != "" {
 		params.Instructions = sdk.String(req.System)
@@ -102,6 +110,19 @@ func (p *Provider) params(req llm.Request) (responses.ResponseNewParams, error) 
 		fn.OfFunction.Description = sdk.String(t.Description)
 		params.Tools = append(params.Tools, fn)
 	}
+	if req.Temperature != nil {
+		params.Temperature = sdk.Float(*req.Temperature)
+	}
+	if req.TopP != nil {
+		params.TopP = sdk.Float(*req.TopP)
+	}
+	switch req.ToolChoice {
+	case "":
+	case "auto", "none", "required":
+		params.ToolChoice.OfToolChoiceMode = sdk.Opt(responses.ToolChoiceOptions(req.ToolChoice))
+	default:
+		params.ToolChoice.OfFunctionTool = &responses.ToolChoiceFunctionParam{Name: req.ToolChoice}
+	}
 	return params, nil
 }
 
@@ -110,7 +131,11 @@ func (p *Provider) input(req llm.Request) (responses.ResponseInputParam, error) 
 	for _, m := range req.Messages {
 		switch m.Role {
 		case llm.User:
-			out = append(out, responses.ResponseInputItemParamOfMessage(m.Text, responses.EasyInputMessageRoleUser))
+			if len(m.Parts) == 0 {
+				out = append(out, responses.ResponseInputItemParamOfMessage(m.Text, responses.EasyInputMessageRoleUser))
+			} else {
+				out = append(out, responses.ResponseInputItemParamOfMessage(userContent(m), responses.EasyInputMessageRoleUser))
+			}
 		case llm.Tool:
 			for _, r := range m.Results {
 				out = append(out, functionOutput(r))
@@ -134,18 +159,48 @@ func (p *Provider) input(req llm.Request) (responses.ResponseInputParam, error) 
 	return out, nil
 }
 
+// userContent is the message's text, then its parts. Request.Check has vetted the parts.
+func userContent(m llm.Message) responses.ResponseInputMessageContentListParam {
+	var out responses.ResponseInputMessageContentListParam
+	if m.Text != "" {
+		out = append(out, responses.ResponseInputContentUnionParam{OfInputText: &responses.ResponseInputTextParam{Text: m.Text}})
+	}
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case llm.PartText:
+			out = append(out, responses.ResponseInputContentUnionParam{OfInputText: &responses.ResponseInputTextParam{Text: part.Text}})
+		case llm.PartImage:
+			out = append(out, responses.ResponseInputContentUnionParam{OfInputImage: &responses.ResponseInputImageParam{
+				ImageURL: sdk.String(part.DataURL()), Detail: responses.ResponseInputImageDetailAuto,
+			}})
+		case llm.PartDocument:
+			file := &responses.ResponseInputFileParam{FileData: sdk.String(part.DataURL())}
+			if part.Name != "" {
+				file.Filename = sdk.String(part.Name)
+			}
+			out = append(out, responses.ResponseInputContentUnionParam{OfInputFile: file})
+		}
+	}
+	return out
+}
+
 // functionOutput is the result's text, followed by its images when it has any.
 func functionOutput(r llm.ToolResult) responses.ResponseInputItemUnionParam {
+	var out responses.ResponseInputItemUnionParam
 	if len(r.Images) == 0 {
-		return responses.ResponseInputItemParamOfFunctionCallOutput(r.CallID, r.Content)
+		out = responses.ResponseInputItemParamOfFunctionCallOutput(r.Content)
+	} else {
+		items := responses.ResponseFunctionCallOutputItemListParam{{OfInputText: &responses.ResponseInputTextContentParam{Text: r.Content}}}
+		for _, img := range r.Images {
+			items = append(items, responses.ResponseFunctionCallOutputItemUnionParam{
+				OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: sdk.String(img.DataURL())},
+			})
+		}
+		out = responses.ResponseInputItemParamOfFunctionCallOutput(items)
 	}
-	items := responses.ResponseFunctionCallOutputItemListParam{{OfInputText: &responses.ResponseInputTextContentParam{Text: r.Content}}}
-	for _, img := range r.Images {
-		items = append(items, responses.ResponseFunctionCallOutputItemUnionParam{
-			OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: sdk.String(img.DataURL())},
-		})
-	}
-	return responses.ResponseInputItemParamOfFunctionCallOutput(r.CallID, items)
+	// openai-go v3.71 made call_id optional in the constructor; the API still requires it.
+	out.OfFunctionCallOutput.CallID = sdk.String(r.CallID)
+	return out
 }
 
 func (p *Provider) response(model string, r *responses.Response) (llm.Response, error) {
@@ -224,10 +279,18 @@ func chatModel(id string) bool {
 	return true
 }
 
+// wrap maps a context overflow to llm.ErrContext and adds the API's message, which the SDK's
+// Error leaves out.
 func wrap(err error) error {
 	var apierr *sdk.Error
-	if errors.As(err, &apierr) && strings.Contains(apierr.Error(), "context_length_exceeded") {
-		return errors.Join(llm.ErrContext, err)
+	if !errors.As(err, &apierr) {
+		return err
+	}
+	if apierr.Code == "context_length_exceeded" || strings.Contains(apierr.RawJSON(), "context_length_exceeded") {
+		err = errors.Join(llm.ErrContext, err)
+	}
+	if apierr.Message != "" {
+		return fmt.Errorf("%w: %s", err, apierr.Message)
 	}
 	return err
 }

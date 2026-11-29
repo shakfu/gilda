@@ -18,6 +18,10 @@ Upgrading from 0.1.0: the first two change the CLI; the rest change the library 
 
 ### Added
 
+- `llm.Message.Parts` carries text, images and PDFs in a user message, after its `Text`. `llm.Request` takes `Temperature`, `TopP`, `Stop` and `ToolChoice`. All four adapters send them, for apps such as margo that embed `llm`. `Request.Check` refuses a malformed part, a non-PDF document, or a tool choice that names no offered tool, before any request. Adapters refuse what their API lacks rather than drop it: `openai` refuses `Stop`, and `anthropic` refuses `Temperature` and `TopP`, which API version 2026-10-21 rejects with a 400 even at their defaults. A model that rejects a parameter its API does take returns the API's error.
+
+- For embedding apps: `MaxTokens` 0 leaves the provider default, except on Anthropic, which requires a cap. `llm.Model.Images` reports image input where the provider's list says so (`anthropic`, `openrouter`). `openrouter.Headers` sets or replaces request headers, such as the `X-Title` attribution.
+
 - `--json` prints a `warning` record for each warning `-p` prints on stderr; it printed none. An untrusted `AGENTS.md` dropped such a run to `ask` mode with nobody to answer, so it refused every write and most of `bash` and still reported `complete`, with only `"permissions":"ask"` in the `result` record as a trace.
 
 - `docs/architecture.md`: the package layers, the tool loop, permission decisions, tasks and front ends, with d2 diagrams in `docs/media` laid out by TALA.
@@ -126,6 +130,12 @@ Upgrading from 0.1.0: the first two change the CLI; the rest change the library 
 
 ### Fixed
 
+- openai-go v3.71 leaves the response body out of `Error()`. Under it, `openai` and `compat` missed context overflows, and their errors read only `400 Bad Request`. Both now match the error's fields and append the API's message. An app that requires newer SDKs than gilda compiles gilda against them, which is how this break showed.
+
+- The OpenRouter SDK from v0.9.143 reports a dropped connection as an error, which it used to discard. Returned as is, it bypassed `llm.ErrIncomplete`, so the agent no longer resent a cut stream. A stream without a finish reason is again `ErrIncomplete`, with the read error attached.
+
+- OpenRouter requests carried no `X-Title`: the SDK's `WithXTitle` does not reach chat requests. It is now set on each request.
+
 - `scripts/eval`'s `TestAKilledRunCountsItsTurns` failed at random under load: the run's 1 s timeout counted from the fake binary's start, which could be killed before it printed. The test now expires the run once the fake has printed.
 
 - `a` at an approval for a network tool allowed every unlisted host for the rest of the session, since an allowance was keyed on tool and reason kind only. It now covers the hosts shown. A call naming several unlisted hosts lists them all; the prompt used to name only the first.
@@ -227,6 +237,8 @@ Upgrading from 0.1.0: the first two change the CLI; the rest change the library 
 - A cost estimate uses the highest long-prompt tier the prompt passes. It took the last matching tier in list order, so a price list with tiers out of order priced a long prompt at a lower tier's rate.
 
 ### Changed
+
+- The SDKs are at their latest releases: anthropic-sdk-go v2.15.0, openai-go v3.108.0 and the OpenRouter SDK v0.9.143. anthropic-sdk-go v2 targets API version 2026-10-21 and sends the API key as `Authorization: Bearer`, not `X-Api-Key`; a gateway behind `--base-url` that reads only `X-Api-Key` stops authenticating. Migration guide: <https://platform.claude.com/docs/en/api/migration-2026-10-21#go>.
 
 - `agent.TaskConfig` builds a task's config from its parent's, as `app.App` does, so an embedding app's `TaskOptions.Build` is one line. A nil `Build` now fails each `task` call with an error. It panicked outside any recover, ending the process.
 

@@ -28,3 +28,26 @@ func TestArgsFallsBackToAnEmptyObject(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckRefusesWhatNoAdapterCanSend(t *testing.T) {
+	tools := []ToolSpec{{Name: "read"}}
+	for name, tc := range map[string]struct {
+		req Request
+		ok  bool
+	}{
+		"plain":          {Request{Messages: []Message{{Role: User, Text: "hi"}}}, true},
+		"parts":          {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: PartText, Text: "a"}, {Kind: PartImage, MediaType: "image/webp", Data: []byte("x")}, {Kind: PartDocument, MediaType: "application/pdf", Data: []byte("x")}}}}}, true},
+		"empty text":     {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: PartText}}}}}, false},
+		"image type":     {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: PartImage, MediaType: "image/tiff", Data: []byte("x")}}}}}, false},
+		"image data":     {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: PartImage, MediaType: "image/png"}}}}}, false},
+		"non-PDF":        {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: PartDocument, MediaType: "text/markdown", Data: []byte("x")}}}}}, false},
+		"unknown kind":   {Request{Messages: []Message{{Role: User, Parts: []Part{{Kind: "audio", Data: []byte("x")}}}}}, false},
+		"choice mode":    {Request{ToolChoice: "required"}, true},
+		"choice tool":    {Request{Tools: tools, ToolChoice: "read"}, true},
+		"choice unknown": {Request{Tools: tools, ToolChoice: "write"}, false},
+	} {
+		if err := tc.req.Check(); (err == nil) != tc.ok {
+			t.Errorf("%s: err %v, want ok %v", name, err, tc.ok)
+		}
+	}
+}

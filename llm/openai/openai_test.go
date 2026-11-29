@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -243,5 +244,86 @@ func TestAForeignPayloadIsRebuilt(t *testing.T) {
 	}
 	if body, _ := json.Marshal(srv.Bodies[0]); !strings.Contains(string(body), `"looking"`) {
 		t.Fatalf("the message was not rebuilt: %s", body)
+	}
+}
+
+// openai-go's Error omits the body, so overflow detection and the message must come from its fields.
+func TestAPIErrorsKeepTheirMessage(t *testing.T) {
+	for body, overflow := range map[string]bool{
+		`{"error":{"code":"context_length_exceeded","message":"too long","type":"invalid_request_error","param":"input"}}`:                         true,
+		`{"error":{"code":"unsupported_parameter","message":"temperature is not supported","type":"invalid_request_error","param":"temperature"}}`: false,
+	} {
+		srv := llmtest.New(t, "status 400\n"+body)
+		_, err := New("openai", "k", srv.URL).Stream(context.Background(), request("gpt-x", llm.Message{Role: llm.User, Text: "hi"}), func(llm.Event) {})
+		if err == nil || errors.Is(err, llm.ErrContext) != overflow {
+			t.Errorf("%s: err %v, want ErrContext %v", body, err, overflow)
+		}
+		var msg struct{ Error struct{ Message string } }
+		_ = json.Unmarshal([]byte(body), &msg)
+		if err != nil && !strings.Contains(err.Error(), msg.Error.Message) {
+			t.Errorf("error %q lacks the API's message %q", err, msg.Error.Message)
+		}
+	}
+}
+
+func TestUserPartsAndSamplingAreSent(t *testing.T) {
+	srv := llmtest.New(t, answer)
+	req := llmtest.Sampling(request("gpt-x", llmtest.PartsMessage()))
+	req.Stop = nil
+	if _, err := New("openai", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	b := srv.Bodies[0]
+	c := llmtest.Get(b, "input", 0, "content")
+	if llmtest.Get(b, "input", 0, "role") != "user" ||
+		llmtest.Get(c, 0, "type") != "input_text" || llmtest.Get(c, 0, "text") != "compare" || llmtest.Get(c, 1, "text") != "these" ||
+		llmtest.Get(c, 2, "type") != "input_image" || llmtest.Get(c, 2, "image_url") != llmtest.PNGDataURL ||
+		llmtest.Get(c, 3, "type") != "input_file" || llmtest.Get(c, 3, "file_data") != llmtest.PDFDataURL || llmtest.Get(c, 3, "filename") != "a.pdf" {
+		t.Fatalf("content %v", c)
+	}
+	if b["temperature"] != 0.5 || b["top_p"] != 0.9 ||
+		llmtest.Get(b, "tool_choice", "type") != "function" || llmtest.Get(b, "tool_choice", "name") != "read" {
+		t.Fatalf("body %v", b)
+	}
+	// A plain message stays a string.
+	srv = llmtest.New(t, answer)
+	if _, err := New("openai", "k", srv.URL).Stream(context.Background(), request("gpt-x", llm.Message{Role: llm.User, Text: "hi"}), func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if llmtest.Get(srv.Bodies[0], "input", 0, "content") != "hi" {
+		t.Fatalf("input %v", llmtest.Get(srv.Bodies[0], "input"))
+	}
+}
+
+func TestToolChoiceModesAndStop(t *testing.T) {
+	for _, choice := range []string{"auto", "none", "required"} {
+		srv := llmtest.New(t, answer)
+		req := request("gpt-x", llm.Message{Role: llm.User, Text: "hi"})
+		req.ToolChoice = choice
+		if _, err := New("openai", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+			t.Fatal(err)
+		}
+		if got := srv.Bodies[0]["tool_choice"]; got != choice {
+			t.Errorf("tool_choice %v, want %s", got, choice)
+		}
+	}
+	// The Responses API has no stop sequences; ignoring them would change the output unasked.
+	srv := llmtest.New(t)
+	req := request("gpt-x", llm.Message{Role: llm.User, Text: "hi"})
+	req.Stop = []string{"END"}
+	if _, err := New("openai", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err == nil || len(srv.Bodies) != 0 {
+		t.Fatalf("err %v after %d requests", err, len(srv.Bodies))
+	}
+}
+
+func TestZeroMaxTokensLeavesTheDefault(t *testing.T) {
+	srv := llmtest.New(t, answer)
+	req := request("gpt-x", llm.Message{Role: llm.User, Text: "hi"})
+	req.MaxTokens = 0
+	if _, err := New("openai", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := srv.Bodies[0]["max_output_tokens"]; ok {
+		t.Fatalf("max_output_tokens sent as %v", v)
 	}
 }

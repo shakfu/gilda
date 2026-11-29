@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -34,6 +35,9 @@ func New(name, key, baseURL string, opts ...option.RequestOption) *Provider {
 func (p *Provider) Name() string { return p.name }
 
 func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
+	if err := req.Check(); err != nil {
+		return llm.Response{}, err
+	}
 	stream := p.client.Chat.Completions.NewStreaming(ctx, params(req))
 	defer stream.Close()
 
@@ -104,13 +108,18 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Ev
 }
 
 // wrap maps a context overflow to llm.ErrContext: llama-server's wording, or the code other
-// servers copy from OpenAI.
+// servers copy from OpenAI. It adds the server's message, which the SDK's Error leaves out.
 func wrap(err error) error {
 	var apierr *sdk.Error
-	if errors.As(err, &apierr) && apierr.StatusCode == http.StatusBadRequest {
-		if s := apierr.Error(); strings.Contains(s, "exceeds the available context size") || strings.Contains(s, "context_length_exceeded") {
-			return errors.Join(llm.ErrContext, err)
-		}
+	if !errors.As(err, &apierr) {
+		return err
+	}
+	if raw := apierr.RawJSON(); apierr.StatusCode == http.StatusBadRequest &&
+		(strings.Contains(raw, "exceeds the available context size") || strings.Contains(raw, "context_length_exceeded")) {
+		err = errors.Join(llm.ErrContext, err)
+	}
+	if apierr.Message != "" {
+		return fmt.Errorf("%w: %s", err, apierr.Message)
 	}
 	return err
 }
@@ -123,7 +132,11 @@ func params(req llm.Request) sdk.ChatCompletionNewParams {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case llm.User:
-			msgs = append(msgs, sdk.UserMessage(m.Text))
+			if len(m.Parts) == 0 {
+				msgs = append(msgs, sdk.UserMessage(m.Text))
+			} else {
+				msgs = append(msgs, sdk.UserMessage(userParts(m)))
+			}
 		case llm.Tool:
 			parts := []sdk.ChatCompletionContentPartUnionParam{sdk.TextContentPart(llm.ImagesIntro)}
 			for _, r := range m.Results {
@@ -158,8 +171,10 @@ func params(req llm.Request) sdk.ChatCompletionNewParams {
 	params := sdk.ChatCompletionNewParams{
 		Model:         shared.ChatModel(req.Model),
 		Messages:      msgs,
-		MaxTokens:     sdk.Int(req.MaxTokens),
 		StreamOptions: sdk.ChatCompletionStreamOptionsParam{IncludeUsage: sdk.Bool(true)},
+	}
+	if req.MaxTokens > 0 {
+		params.MaxTokens = sdk.Int(req.MaxTokens)
 	}
 	if req.Effort != "" {
 		params.ReasoningEffort = shared.ReasoningEffort(req.Effort)
@@ -171,7 +186,47 @@ func params(req llm.Request) sdk.ChatCompletionNewParams {
 			Parameters:  t.Schema,
 		}))
 	}
+	if req.Temperature != nil {
+		params.Temperature = sdk.Float(*req.Temperature)
+	}
+	if req.TopP != nil {
+		params.TopP = sdk.Float(*req.TopP)
+	}
+	if len(req.Stop) > 0 {
+		params.Stop.OfStringArray = req.Stop
+	}
+	switch req.ToolChoice {
+	case "":
+	case "auto", "none", "required":
+		params.ToolChoice.OfAuto = sdk.String(req.ToolChoice)
+	default:
+		params.ToolChoice = sdk.ToolChoiceOptionFunctionToolChoice(sdk.ChatCompletionNamedToolChoiceFunctionParam{Name: req.ToolChoice})
+	}
 	return params
+}
+
+// userParts is the message's text, then its parts. Request.Check has vetted the parts. A server
+// without PDF support rejects a document part with its own error.
+func userParts(m llm.Message) []sdk.ChatCompletionContentPartUnionParam {
+	var out []sdk.ChatCompletionContentPartUnionParam
+	if m.Text != "" {
+		out = append(out, sdk.TextContentPart(m.Text))
+	}
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case llm.PartText:
+			out = append(out, sdk.TextContentPart(part.Text))
+		case llm.PartImage:
+			out = append(out, sdk.ImageContentPart(sdk.ChatCompletionContentPartImageImageURLParam{URL: part.DataURL()}))
+		case llm.PartDocument:
+			file := sdk.ChatCompletionContentPartFileFileParam{FileData: sdk.String(part.DataURL())}
+			if part.Name != "" {
+				file.Filename = sdk.String(part.Name)
+			}
+			out = append(out, sdk.FileContentPart(file))
+		}
+	}
+	return out
 }
 
 func (p *Provider) Models(ctx context.Context) ([]llm.Model, error) {

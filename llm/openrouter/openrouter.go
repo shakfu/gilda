@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,14 +27,27 @@ import (
 )
 
 type Provider struct {
-	name   string
-	client *sdk.OpenRouter
+	name    string
+	client  *sdk.OpenRouter
+	headers map[string]string
 }
 
-func New(name, key, baseURL string) *Provider {
+// Option configures a Provider.
+type Option func(*Provider)
+
+// Headers adds or replaces headers sent with each chat request, such as OpenRouter's app
+// attribution: X-Title (default "gilda") and HTTP-Referer.
+func Headers(h map[string]string) Option {
+	return func(p *Provider) {
+		for k, v := range h {
+			p.headers[k] = v
+		}
+	}
+}
+
+func New(name, key, baseURL string, options ...Option) *Provider {
 	opts := []sdk.SDKOption{
 		sdk.WithSecurity(key),
-		sdk.WithXTitle("gilda"),
 		sdk.WithClient(streamClient),
 		// The SDK's default backs off on 5xx for up to an hour, which would hang a -p run.
 		sdk.WithRetryConfig(retry.Config{
@@ -47,7 +61,11 @@ func New(name, key, baseURL string) *Provider {
 	if baseURL != "" {
 		opts = append(opts, sdk.WithServerURL(baseURL))
 	}
-	return &Provider{name: name, client: sdk.New(opts...)}
+	p := &Provider{name: name, client: sdk.New(opts...), headers: map[string]string{"X-Title": "gilda"}}
+	for _, o := range options {
+		o(p)
+	}
+	return p
 }
 
 // streamClient bounds connecting and waiting for headers but not the response. The SDK's
@@ -67,8 +85,13 @@ var streamClient = &http.Client{
 func (p *Provider) Name() string { return p.name }
 
 func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
+	if err := req.Check(); err != nil {
+		return llm.Response{}, err
+	}
+	// The SDK's sdk.WithXTitle no longer reaches chat requests, so headers are set per request.
 	res, err := p.client.Chat.Send(ctx, p.request(req), nil,
-		operations.WithAcceptHeaderOverride(operations.AcceptHeaderEnumTextEventStream))
+		operations.WithAcceptHeaderOverride(operations.AcceptHeaderEnumTextEventStream),
+		operations.WithSetHeaders(p.headers))
 	if err != nil {
 		return llm.Response{}, wrap(err)
 	}
@@ -86,15 +109,16 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Ev
 		}
 		acc.add(chunk, emit)
 	}
-	if err := events.Err(); err != nil {
-		return llm.Response{}, err
-	}
-	// The SDK's reader returns no error when the connection drops, so a cancel shows here.
+	// A cancel can surface as a read error, so it is checked first.
 	if err := ctx.Err(); err != nil {
 		return llm.Response{}, err
 	}
+	// The SDK reports a dropped connection as a plain error; ErrIncomplete lets the agent resend.
 	if acc.finish == "" {
 		return llm.Response{}, llm.Incomplete(ctx)
+	}
+	if err := events.Err(); err != nil {
+		return llm.Response{}, err
 	}
 	return acc.response(p.name, req.Model), nil
 }
@@ -110,8 +134,12 @@ func (p *Provider) request(req llm.Request) components.ChatRequest {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case llm.User:
+			content := components.CreateChatUserMessageContentStr(m.Text)
+			if len(m.Parts) > 0 {
+				content = components.CreateChatUserMessageContentArrayOfChatContentItems(userItems(m))
+			}
 			msgs = append(msgs, components.CreateChatMessagesUser(components.ChatUserMessage{
-				Content: components.CreateChatUserMessageContentStr(m.Text),
+				Content: content,
 				Role:    components.ChatUserMessageRoleUser,
 			}))
 		case llm.Tool:
@@ -160,13 +188,15 @@ func (p *Provider) request(req llm.Request) components.ChatRequest {
 	stream := true
 	include := true
 	r := components.ChatRequest{
-		Model:     &req.Model,
-		Messages:  msgs,
-		Stream:    &stream,
-		MaxTokens: optionalnullable.From(&req.MaxTokens),
+		Model:    &req.Model,
+		Messages: msgs,
+		Stream:   &stream,
 		// Opt-in prompt caching for Anthropic models; other models cache on their own.
 		CacheControl:  &components.AnthropicCacheControlDirective{Type: components.AnthropicCacheControlDirectiveTypeEphemeral},
 		StreamOptions: optionalnullable.From(&components.ChatStreamOptions{IncludeUsage: &include}),
+	}
+	if req.MaxTokens > 0 {
+		r.MaxTokens = optionalnullable.From(&req.MaxTokens)
 	}
 	if req.SessionID != "" {
 		// Sticky routing: a cache lives with one upstream provider.
@@ -187,7 +217,63 @@ func (p *Provider) request(req llm.Request) components.ChatRequest {
 			},
 		}))
 	}
+	if req.Temperature != nil {
+		r.Temperature = optionalnullable.From(req.Temperature)
+	}
+	if req.TopP != nil {
+		r.TopP = optionalnullable.From(req.TopP)
+	}
+	if len(req.Stop) > 0 {
+		stop := components.CreateChatRequestStopArrayOfStr(req.Stop)
+		r.Stop = optionalnullable.From(&stop)
+	}
+	if choice, ok := toolChoice(req.ToolChoice); ok {
+		r.ToolChoice = &choice
+	}
 	return r
+}
+
+// userItems is the message's text, then its parts. Request.Check has vetted the parts.
+func userItems(m llm.Message) []components.ChatContentItems {
+	var out []components.ChatContentItems
+	if m.Text != "" {
+		out = append(out, components.CreateChatContentItemsText(components.ChatContentText{Text: m.Text}))
+	}
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case llm.PartText:
+			out = append(out, components.CreateChatContentItemsText(components.ChatContentText{Text: part.Text}))
+		case llm.PartImage:
+			out = append(out, components.CreateChatContentItemsImageURL(components.ChatContentImage{
+				ImageURL: components.ChatContentImageImageURL{URL: part.DataURL()},
+			}))
+		case llm.PartDocument:
+			data := part.DataURL()
+			file := components.ChatContentFileFile{FileData: &data}
+			if part.Name != "" {
+				file.Filename = &part.Name
+			}
+			out = append(out, components.CreateChatContentItemsFile(components.ChatContentFile{File: file}))
+		}
+	}
+	return out
+}
+
+func toolChoice(s string) (components.ChatToolChoice, bool) {
+	switch s {
+	case "":
+		return components.ChatToolChoice{}, false
+	case "auto":
+		return components.CreateChatToolChoiceChatToolChoiceAuto(components.ChatToolChoiceAutoAuto), true
+	case "none":
+		return components.CreateChatToolChoiceChatToolChoiceNone(components.ChatToolChoiceNoneNone), true
+	case "required":
+		return components.CreateChatToolChoiceChatToolChoiceRequired(components.ChatToolChoiceRequiredRequired), true
+	}
+	return components.CreateChatToolChoiceChatNamedToolChoice(components.ChatNamedToolChoice{
+		Type:     components.ChatNamedToolChoiceTypeFunction,
+		Function: components.ChatNamedToolChoiceFunction{Name: s},
+	}), true
 }
 
 type partial struct {
@@ -334,7 +420,7 @@ func (p *Provider) Models(ctx context.Context) ([]llm.Model, error) {
 	}
 	out := make([]llm.Model, 0, len(models))
 	for _, m := range models {
-		out = append(out, llm.Model{ID: m.ID, Context: deref(m.ContextLength)})
+		out = append(out, llm.Model{ID: m.ID, Context: deref(m.ContextLength), Images: slices.Contains(m.Architecture.InputModalities, components.InputModalityImage)})
 	}
 	return out, nil
 }

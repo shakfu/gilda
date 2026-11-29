@@ -239,3 +239,64 @@ func TestAForeignPayloadIsRebuilt(t *testing.T) {
 		t.Fatalf("the message was not rebuilt: %s", body)
 	}
 }
+
+func TestUserPartsAndSamplingAreSent(t *testing.T) {
+	srv := llmtest.New(t, plainAnswer)
+	req := llmtest.Sampling(request("claude-x", llmtest.PartsMessage()))
+	req.Temperature, req.TopP = nil, nil
+	if _, err := New("anthropic", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	b := srv.Bodies[0]
+	c := llmtest.Get(b, "messages", 0, "content")
+	if llmtest.Get(c, 0, "text") != "compare" || llmtest.Get(c, 1, "text") != "these" ||
+		llmtest.Get(c, 2, "type") != "image" || llmtest.Get(c, 2, "source", "data") != "UE5HREFUQQ==" ||
+		llmtest.Get(c, 3, "type") != "document" || llmtest.Get(c, 3, "source", "data") != "UERGREFUQQ==" ||
+		llmtest.Get(c, 3, "source", "media_type") != "application/pdf" || llmtest.Get(c, 3, "title") != "a.pdf" {
+		t.Fatalf("content %v", c)
+	}
+	if llmtest.Get(b, "stop_sequences", 0) != "END" ||
+		llmtest.Get(b, "tool_choice", "type") != "tool" || llmtest.Get(b, "tool_choice", "name") != "read" {
+		t.Fatalf("body %v", b)
+	}
+}
+
+func TestToolChoiceModes(t *testing.T) {
+	for choice, want := range map[string]string{"auto": "auto", "none": "none", "required": "any"} {
+		srv := llmtest.New(t, plainAnswer)
+		req := request("claude-x", llm.Message{Role: llm.User, Text: "hi"})
+		req.ToolChoice = choice
+		if _, err := New("anthropic", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+			t.Fatal(err)
+		}
+		if got := llmtest.Get(srv.Bodies[0], "tool_choice", "type"); got != want {
+			t.Errorf("%s: tool_choice %v, want %s", choice, got, want)
+		}
+	}
+	// Unset sends no tool_choice, temperature, top_p or stop_sequences.
+	srv := llmtest.New(t, plainAnswer)
+	if _, err := New("anthropic", "k", srv.URL).Stream(context.Background(), request("claude-x", llm.Message{Role: llm.User, Text: "hi"}), func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"tool_choice", "temperature", "top_p", "stop_sequences"} {
+		if v, ok := srv.Bodies[0][k]; ok {
+			t.Errorf("%s sent as %v", k, v)
+		}
+	}
+}
+
+// A malformed part, and the sampling parameters API version 2026-10-21 rejects, fail before
+// any request.
+func TestAnInvalidRequestIsRefusedBeforeSending(t *testing.T) {
+	bad := request("claude-x", llm.Message{Role: llm.User, Parts: []llm.Part{{Kind: llm.PartDocument, MediaType: "text/plain", Data: []byte("x")}}})
+	temp := request("claude-x", llm.Message{Role: llm.User, Text: "hi"})
+	temp.Temperature = llm.Float(1)
+	topP := request("claude-x", llm.Message{Role: llm.User, Text: "hi"})
+	topP.TopP = llm.Float(0.9)
+	for name, req := range map[string]llm.Request{"part": bad, "temperature": temp, "top_p": topP} {
+		srv := llmtest.New(t)
+		if _, err := New("anthropic", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err == nil || len(srv.Bodies) != 0 {
+			t.Errorf("%s: err %v after %d requests", name, err, len(srv.Bodies))
+		}
+	}
+}

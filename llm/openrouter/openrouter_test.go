@@ -246,3 +246,53 @@ func TestAForeignPayloadIsRebuilt(t *testing.T) {
 		t.Fatalf("the message was not rebuilt: %s", body)
 	}
 }
+
+func TestUserPartsAndSamplingAreSent(t *testing.T) {
+	srv := llmtest.New(t, answer)
+	if _, err := New("openrouter", "k", srv.URL).Stream(context.Background(), llmtest.Sampling(request("m", llmtest.PartsMessage())), func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	b := srv.Bodies[0]
+	c := llmtest.Get(b, "messages", 1, "content")
+	if llmtest.Get(b, "messages", 1, "role") != "user" ||
+		llmtest.Get(c, 0, "text") != "compare" || llmtest.Get(c, 1, "text") != "these" ||
+		llmtest.Get(c, 2, "type") != "image_url" || llmtest.Get(c, 2, "image_url", "url") != llmtest.PNGDataURL ||
+		llmtest.Get(c, 3, "type") != "file" || llmtest.Get(c, 3, "file", "file_data") != llmtest.PDFDataURL || llmtest.Get(c, 3, "file", "filename") != "a.pdf" {
+		t.Fatalf("content %v", c)
+	}
+	if b["temperature"] != 0.5 || b["top_p"] != 0.9 || llmtest.Get(b, "stop", 0) != "END" ||
+		llmtest.Get(b, "tool_choice", "type") != "function" || llmtest.Get(b, "tool_choice", "function", "name") != "read" {
+		t.Fatalf("body %v", b)
+	}
+	srv = llmtest.New(t, answer)
+	req := request("m", llm.Message{Role: llm.User, Text: "hi"})
+	req.ToolChoice = "required"
+	if _, err := New("openrouter", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if b := srv.Bodies[0]; b["tool_choice"] != "required" || llmtest.Get(b, "messages", 1, "content") != "hi" {
+		t.Fatalf("body %v", b)
+	}
+}
+
+func TestZeroMaxTokensAndAppHeaders(t *testing.T) {
+	srv := llmtest.New(t, answer, answer)
+	req := request("m", llm.Message{Role: llm.User, Text: "hi"})
+	req.MaxTokens = 0
+	if _, err := New("openrouter", "k", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := srv.Bodies[0]["max_tokens"]; ok {
+		t.Fatalf("max_tokens sent as %v", v)
+	}
+	if got := srv.Headers[0].Get("X-Title"); got != "gilda" {
+		t.Fatalf("default X-Title %q", got)
+	}
+	p := New("openrouter", "k", srv.URL, Headers(map[string]string{"X-Title": "margo", "HTTP-Referer": "https://example.com"}))
+	if _, err := p.Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if h := srv.Headers[1]; h.Get("X-Title") != "margo" || h.Get("HTTP-Referer") != "https://example.com" {
+		t.Fatalf("headers %v", h)
+	}
+}

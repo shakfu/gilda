@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 type Role string
@@ -59,11 +60,67 @@ func (i Image) DataURL() string {
 func (i Image) Base64() string { return base64.StdEncoding.EncodeToString(i.Data) }
 
 type Message struct {
-	Role    Role         `json:"role"`
-	Text    string       `json:"text,omitempty"`
+	Role Role   `json:"role"`
+	Text string `json:"text,omitempty"`
+	// Parts follow Text in a user message. Leave Text empty to place text among them.
+	Parts   []Part       `json:"parts,omitempty"`
 	Calls   []ToolCall   `json:"calls,omitempty"`
 	Results []ToolResult `json:"results,omitempty"`
 	Native  *Native      `json:"-"`
+}
+
+type PartKind string
+
+const (
+	PartText  PartKind = "text"
+	PartImage PartKind = "image"
+	// PartDocument is a PDF. Send other documents as text.
+	PartDocument PartKind = "document"
+)
+
+// Part is one block of a user message: text, an image or a PDF.
+type Part struct {
+	Kind PartKind `json:"kind"`
+	Text string   `json:"text,omitempty"`
+	// MediaType is image/png, image/jpeg, image/gif or image/webp for an image, and
+	// application/pdf for a document.
+	MediaType string `json:"media_type,omitempty"`
+	Data      []byte `json:"data,omitempty"`
+	// Name is a document's file name, sent where the API takes one.
+	Name string `json:"name,omitempty"`
+}
+
+// Base64 encodes the part's data.
+func (p Part) Base64() string { return base64.StdEncoding.EncodeToString(p.Data) }
+
+// DataURL encodes the part's data as a data: URL.
+func (p Part) DataURL() string { return "data:" + p.MediaType + ";base64," + p.Base64() }
+
+var imageTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true}
+
+// Check reports a part no adapter can send, before any request is made.
+func (p Part) Check() error {
+	switch p.Kind {
+	case PartText:
+		if p.Text == "" {
+			return errors.New("text part is empty")
+		}
+		return nil
+	case PartImage:
+		if !imageTypes[p.MediaType] {
+			return fmt.Errorf("image part has media type %q; want image/png, image/jpeg, image/gif or image/webp", p.MediaType)
+		}
+	case PartDocument:
+		if p.MediaType != "application/pdf" {
+			return fmt.Errorf("document part has media type %q; send documents other than PDF as text", p.MediaType)
+		}
+	default:
+		return fmt.Errorf("unknown part kind %q", p.Kind)
+	}
+	if len(p.Data) == 0 {
+		return fmt.Errorf("%s part has no data", p.Kind)
+	}
+	return nil
 }
 
 // Native is a provider's own representation of an assistant message.
@@ -125,12 +182,45 @@ type Request struct {
 	System   string
 	Messages []Message
 	Tools    []ToolSpec
-	// MaxTokens caps one response.
+	// MaxTokens caps one response. Zero leaves the provider default; Anthropic has none and
+	// rejects the request.
 	MaxTokens int64
 	// Effort is "", "low", "medium", "high", "xhigh" or "max". Empty leaves the model default.
 	Effort string
 	// SessionID keys prompt caching and sticky routing where the provider supports it.
 	SessionID string
+	// Temperature and TopP are nil for the model default. A model may reject them, as Anthropic
+	// models do with extended thinking; the API's error is returned.
+	Temperature *float64
+	TopP        *float64
+	// Stop ends a response at any of these strings. The OpenAI Responses API has no such field,
+	// so the openai adapter refuses a request that sets it.
+	Stop []string
+	// ToolChoice is "", "auto", "none", "required", or the name of one tool to call. Empty
+	// leaves the provider default.
+	ToolChoice string
+}
+
+// Check reports a request no adapter can send: a malformed part, or a ToolChoice that names no
+// tool in Tools.
+func (r Request) Check() error {
+	for _, m := range r.Messages {
+		for _, p := range m.Parts {
+			if err := p.Check(); err != nil {
+				return err
+			}
+		}
+	}
+	switch r.ToolChoice {
+	case "", "auto", "none", "required":
+		return nil
+	}
+	for _, t := range r.Tools {
+		if t.Name == r.ToolChoice {
+			return nil
+		}
+	}
+	return fmt.Errorf("tool choice %q names no offered tool", r.ToolChoice)
 }
 
 type Usage struct {
@@ -192,6 +282,9 @@ type Event struct {
 type Model struct {
 	ID      string
 	Context int64
+	// Images is set when the provider's list says the model accepts images. A list that
+	// reports no capabilities, such as OpenAI's, leaves it false.
+	Images bool
 }
 
 type Provider interface {

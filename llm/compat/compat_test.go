@@ -2,6 +2,7 @@ package compat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -82,6 +83,12 @@ func TestContextOverflowIsReported(t *testing.T) {
 		srv.Close()
 		if err == nil || errors.Is(err, llm.ErrContext) != want {
 			t.Errorf("%s: err %v, want ErrContext %v", body, err, want)
+		}
+		// openai-go's Error omits the body; wrap restores the server's message.
+		var msg struct{ Error struct{ Message string } }
+		_ = json.Unmarshal([]byte(body), &msg)
+		if err != nil && !strings.Contains(err.Error(), msg.Error.Message) {
+			t.Errorf("error %q lacks the server's message %q", err, msg.Error.Message)
 		}
 	}
 }
@@ -170,5 +177,42 @@ func TestAKeepAliveCommentIsIgnored(t *testing.T) {
 	}
 	if resp.Message.Text != "Hi" {
 		t.Fatalf("text %q", resp.Message.Text)
+	}
+}
+
+func TestUserPartsAndSamplingAreSent(t *testing.T) {
+	srv := llmtest.New(t, turn)
+	req := llmtest.Sampling(llm.Request{Model: "local", Messages: []llm.Message{llmtest.PartsMessage()}, Tools: []llm.ToolSpec{{Name: "read"}}})
+	if _, err := New("llamacpp", "", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	b := srv.Bodies[0]
+	c := llmtest.Get(b, "messages", 0, "content")
+	if llmtest.Get(c, 0, "text") != "compare" || llmtest.Get(c, 1, "text") != "these" ||
+		llmtest.Get(c, 2, "image_url", "url") != llmtest.PNGDataURL ||
+		llmtest.Get(c, 3, "type") != "file" || llmtest.Get(c, 3, "file", "file_data") != llmtest.PDFDataURL || llmtest.Get(c, 3, "file", "filename") != "a.pdf" {
+		t.Fatalf("content %v", c)
+	}
+	if b["temperature"] != 0.5 || b["top_p"] != 0.9 || llmtest.Get(b, "stop", 0) != "END" ||
+		llmtest.Get(b, "tool_choice", "type") != "function" || llmtest.Get(b, "tool_choice", "function", "name") != "read" {
+		t.Fatalf("body %v", b)
+	}
+	srv = llmtest.New(t, turn)
+	req = llm.Request{Model: "local", Messages: []llm.Message{{Role: llm.User, Text: "hi"}}, ToolChoice: "none"}
+	if _, err := New("llamacpp", "", srv.URL).Stream(context.Background(), req, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if b := srv.Bodies[0]; b["tool_choice"] != "none" || llmtest.Get(b, "messages", 0, "content") != "hi" {
+		t.Fatalf("body %v", b)
+	}
+}
+
+func TestZeroMaxTokensLeavesTheDefault(t *testing.T) {
+	srv := llmtest.New(t, turn)
+	if _, err := New("llamacpp", "", srv.URL).Stream(context.Background(), llm.Request{Model: "local", Messages: []llm.Message{{Role: llm.User, Text: "hi"}}}, func(llm.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := srv.Bodies[0]["max_tokens"]; ok {
+		t.Fatalf("max_tokens sent as %v", v)
 	}
 }

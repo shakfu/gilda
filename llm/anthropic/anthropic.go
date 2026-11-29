@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"strings"
 
-	sdk "github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
+	sdk "github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
 	"github.com/shakfu/gilda/llm"
 )
@@ -37,6 +37,13 @@ func New(name, key, baseURL string, opts ...option.RequestOption) *Provider {
 func (p *Provider) Name() string { return p.name }
 
 func (p *Provider) Stream(ctx context.Context, req llm.Request, emit func(llm.Event)) (llm.Response, error) {
+	if err := req.Check(); err != nil {
+		return llm.Response{}, err
+	}
+	// API version 2026-10-21 rejects both with a 400, even at their defaults.
+	if req.Temperature != nil || req.TopP != nil {
+		return llm.Response{}, errors.New("anthropic: the Messages API takes no temperature or top_p")
+	}
 	stream := p.client.Messages.NewStreaming(ctx, p.params(req))
 	defer stream.Close()
 
@@ -101,6 +108,18 @@ func (p *Provider) params(req llm.Request) sdk.MessageNewParams {
 	if req.Effort != "" {
 		params.OutputConfig = sdk.OutputConfigParam{Effort: sdk.OutputConfigEffort(req.Effort)}
 	}
+	params.StopSequences = req.Stop
+	switch req.ToolChoice {
+	case "":
+	case "auto":
+		params.ToolChoice = sdk.ToolChoiceUnionParam{OfAuto: &sdk.ToolChoiceAutoParam{}}
+	case "none":
+		params.ToolChoice = sdk.ToolChoiceUnionParam{OfNone: &sdk.ToolChoiceNoneParam{}}
+	case "required":
+		params.ToolChoice = sdk.ToolChoiceUnionParam{OfAny: &sdk.ToolChoiceAnyParam{}}
+	default:
+		params.ToolChoice = sdk.ToolChoiceParamOfTool(req.ToolChoice)
+	}
 	return params
 }
 
@@ -109,7 +128,7 @@ func (p *Provider) messages(req llm.Request) []sdk.MessageParam {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case llm.User:
-			out = append(out, sdk.NewUserMessage(sdk.NewTextBlock(m.Text)))
+			out = append(out, sdk.NewUserMessage(userBlocks(m)...))
 		case llm.Tool:
 			blocks := make([]sdk.ContentBlockParamUnion, 0, len(m.Results))
 			for _, r := range m.Results {
@@ -137,6 +156,29 @@ func (p *Provider) messages(req llm.Request) []sdk.MessageParam {
 		}
 	}
 	return out
+}
+
+// userBlocks is the message's text, then its parts. Request.Check has vetted the parts.
+func userBlocks(m llm.Message) []sdk.ContentBlockParamUnion {
+	var blocks []sdk.ContentBlockParamUnion
+	if m.Text != "" || len(m.Parts) == 0 {
+		blocks = append(blocks, sdk.NewTextBlock(m.Text))
+	}
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case llm.PartText:
+			blocks = append(blocks, sdk.NewTextBlock(part.Text))
+		case llm.PartImage:
+			blocks = append(blocks, sdk.NewImageBlockBase64(part.MediaType, part.Base64()))
+		case llm.PartDocument:
+			doc := sdk.NewDocumentBlock(sdk.Base64PDFSourceParam{Data: part.Base64()})
+			if part.Name != "" {
+				doc.OfDocument.Title = sdk.String(part.Name)
+			}
+			blocks = append(blocks, doc)
+		}
+	}
+	return blocks
 }
 
 // toolResult carries the result's images after its text, inside the tool_result block.
@@ -193,7 +235,7 @@ func (p *Provider) Models(ctx context.Context) ([]llm.Model, error) {
 	iter := p.client.Models.ListAutoPaging(ctx, sdk.ModelListParams{})
 	for iter.Next() {
 		m := iter.Current()
-		out = append(out, llm.Model{ID: m.ID, Context: m.MaxInputTokens})
+		out = append(out, llm.Model{ID: m.ID, Context: m.MaxInputTokens, Images: m.Capabilities.ImageInput.Supported})
 	}
 	return out, iter.Err()
 }
@@ -238,7 +280,7 @@ func (codec) Decode(raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return nil, err
 	}
-	if v.Role != sdk.MessageParamRoleAssistant || len(v.Content) == 0 {
+	if v.OfAssistant == nil || len(v.OfAssistant.Content) == 0 {
 		return nil, errors.New("anthropic: native payload is not an assistant message")
 	}
 	return v, nil
